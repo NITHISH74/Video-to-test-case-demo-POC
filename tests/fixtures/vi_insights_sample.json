@@ -1,0 +1,31 @@
+{
+  "id": "abc123def",
+  "state": "Processed",
+  "durationInSeconds": 312.5,
+  "summarizedInsights": {
+    "duration": "PT5M12.5S",
+    "keywords": [{"name": "Settings"}, {"name": "Permissions"}, {"name": "Save"}],
+    "topics": [{"name": "Account management"}],
+    "scenes": [
+      {"start": "0:00:00", "end": "0:01:30", "name": "Open the admin console"},
+      {"start": "0:01:30", "end": "0:03:40", "name": "Edit a role"},
+      {"start": "0:03:40", "end": "0:05:12", "name": "Save and confirm"}
+    ]
+  },
+  "insights": {
+    "transcript": [
+      {"text": "First I sign in as an administrator.", "speakerName": "Presenter",
+       "instances": [{"start": "0:00:04.1", "end": "0:00:07.0"}]},
+      {"text": "Now I open Settings from the left navigation.", "speakerName": "Presenter",
+       "instances": [{"start": "0:00:09.5", "end": "0:00:14.0"}]},
+      {"text": "Notice the Save button is greyed out right now.", "speakerName": "Presenter",
+       "instances": [{"start": "0:01:44.2", "end": "0:01:49.0"}]}
+    ],
+    "ocr": [
+      {"text": "Settings", "instances": [{"start": "0:00:09.8"}]},
+      {"text": "Users & Permissions", "instances": [{"start": "0:00:15.2"}]},
+      {"text": "Save", "instances": [{"start": "0:01:44.5"}]},
+      {"text": "Changes saved successfully", "instances": [{"start": "0:03:52.1"}]}
+    ]
+  }
+}

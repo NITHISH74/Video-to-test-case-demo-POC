@@ -8,6 +8,7 @@ The module is written against the **new** ``google-genai`` SDK
 
 from __future__ import annotations
 
+import os
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -81,7 +82,12 @@ DEFAULT_MODEL_ID: str = next(
 # ---------------------------------------------------------------------------
 BACKEND_AI_STUDIO = "Free Pilot POC (Google AI Studio)"
 BACKEND_VERTEX = "Enterprise Vertex AI"
-BACKEND_OPTIONS: tuple[str, ...] = (BACKEND_AI_STUDIO, BACKEND_VERTEX)
+BACKEND_VIDEO_INDEXER = "Azure AI Video Indexer"
+BACKEND_OPTIONS: tuple[str, ...] = (
+    BACKEND_AI_STUDIO,
+    BACKEND_VERTEX,
+    BACKEND_VIDEO_INDEXER,
+)
 
 MEDIA_RESOLUTION_OPTIONS: tuple[str, ...] = ("HIGH", "MEDIUM", "LOW")
 DEFAULT_MEDIA_RESOLUTION = "HIGH"
@@ -185,6 +191,39 @@ class AnalysisConfig:
 @dataclass(slots=True)
 class AIStudioCredentials:
     api_key: str
+
+
+@dataclass(slots=True)
+class VideoIndexerCredentials:
+    """Azure Video Indexer settings.
+
+    ``access_token`` may be left empty when the ARM token exchange is available
+    (needs subscription id, resource group, account name and an ``az login`` identity
+    with a role on the resource).
+    """
+
+    account_id: str
+    location: str
+    subscription_id: str = ""
+    resource_group: str = ""
+    account_name: str = ""
+    access_token: str = ""
+    subscription_key: str = ""
+
+    def to_config(self):
+        """Build a ``video_indexer.VideoIndexerConfig`` without importing at module load."""
+
+        from video_indexer import VideoIndexerConfig
+
+        return VideoIndexerConfig(
+            account_id=self.account_id,
+            location=self.location.strip().lower().replace(" ", ""),
+            subscription_id=self.subscription_id,
+            resource_group=self.resource_group,
+            account_name=self.account_name,
+            static_token=self.access_token or None,
+            subscription_key=self.subscription_key or None,
+        )
 
 
 @dataclass(slots=True)
@@ -724,9 +763,101 @@ def _run_vertex(
 # ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
+def _run_video_indexer(
+    config: AnalysisConfig,
+    credentials: VideoIndexerCredentials,
+    video_path: Path | str | None,
+    progress: ExecutionProgress,
+) -> tuple[TestSuite, str, float, int, int, int]:
+    """Index with Azure Video Indexer, then generate the suite with an LLM.
+
+    This is a **two-stage** pipeline and cannot be collapsed into one:
+
+        video -> VI index (transcript + OCR + scenes) -> Gemini -> TestSuite
+
+    VI has no notion of "steps" or "expected result" in its taxonomy, so stage two is
+    mandatory. ``config.model_id`` selects the stage-two model - the same registry and the
+    same ``SYSTEM_INSTRUCTION`` as the native backends, so output stays comparable.
+    """
+
+    from vi_insights import build_digest
+    from video_indexer import VideoIndexerClient, VideoIndexerError
+
+    if video_path is None:
+        raise VideoTestSuiteError("Upload a video file before generating test cases.")
+
+    started = time.perf_counter()
+    path = Path(video_path)
+
+    try:
+        with VideoIndexerClient(credentials.to_config()) as vi:
+            progress.stage("upload", "Uploading video to Azure Video Indexer")
+            indexed = vi.upload_file(path, indexing_preset="standardVideo")
+            progress.stage("processing", f"Indexing on Azure (video {indexed.video_id})")
+            vi.wait_until_indexed(
+                indexed.video_id,
+                poll_seconds=10.0,
+                on_progress=lambda state: progress.detail(f"Video Indexer: {state}"),
+            )
+            insights = vi.get_insights(indexed.video_id)
+    except VideoIndexerError as exc:
+        raise VideoTestSuiteError(f"Azure Video Indexer: {exc}") from exc
+
+    digest = build_digest(insights)
+    progress.stage("analyzing", "Generating test cases from the Video Indexer index")
+
+    prompt = (
+        build_user_prompt(config.prompt_context)
+        + "\n\nSOURCE MATERIAL (Azure Video Indexer - transcript, on-screen OCR text, scenes)"
+        + "\nThis is indexed text, not the video itself. Timestamps are authoritative; use"
+        + " them for the video_timestamp field. Note what the index CANNOT tell you: whether a"
+        + " control was enabled, focused or disabled, and the order of actions less than a"
+        + " second apart. Do not invent state you cannot see.\n\n"
+        + digest.to_prompt()
+    )
+
+    creds: Any
+    if config.backend == BACKEND_VERTEX:
+        creds = VertexCredentials(
+            project_id=os.environ.get("GOOGLE_CLOUD_PROJECT", ""),
+            location=os.environ.get("GOOGLE_CLOUD_LOCATION", "global"),
+        )
+        client = create_vertex_client(creds)
+    else:
+        creds = AIStudioCredentials(api_key=os.environ.get("GEMINI_API_KEY", ""))
+        if not creds.api_key:
+            raise VideoTestSuiteError(
+                "The Azure Video Indexer backend still needs a Gemini key for stage two "
+                "(GEMINI_API_KEY) - VI returns an index, not test cases, so an LLM must "
+                "write them."
+            )
+        client = create_ai_studio_client(creds)
+
+    # Stage two is text-only: no video part, the digest carries the content.
+    contents = [types.Part.from_text(text=prompt)]
+    response = _generate_with_guidance(
+        client,
+        model=config.model_id,
+        contents=contents,
+        config=build_generation_config(config),
+        progress=progress,
+    )
+    suite = parse_suite_from_response(response)
+    latency = time.perf_counter() - started
+    input_tokens, output_tokens, thinking_tokens = extract_usage(response)
+    return (
+        suite,
+        "Azure Video Indexer",
+        latency,
+        input_tokens,
+        output_tokens,
+        thinking_tokens,
+    )
+
+
 def generate_test_suite(
     config: AnalysisConfig,
-    credentials: AIStudioCredentials | VertexCredentials,
+    credentials: AIStudioCredentials | VertexCredentials | VideoIndexerCredentials,
     *,
     video_path: Path | str | None = None,
     video_bytes: bytes | None = None,
@@ -740,7 +871,21 @@ def generate_test_suite(
     progress = progress or ExecutionProgress()
     mime_type = mime_type_for(video_filename)
 
-    if config.backend == BACKEND_AI_STUDIO:
+    if config.backend == BACKEND_VIDEO_INDEXER:
+        if not isinstance(credentials, VideoIndexerCredentials):
+            raise VideoTestSuiteError(
+                "The Azure Video Indexer backend needs VI credentials (account ID, "
+                "location, and either a pre-generated token or ARM details)."
+            )
+        (
+            suite,
+            upload_mode,
+            latency,
+            input_tokens,
+            output_tokens,
+            thinking_tokens,
+        ) = _run_video_indexer(config, credentials, video_path, progress)
+    elif config.backend == BACKEND_AI_STUDIO:
         if not isinstance(credentials, AIStudioCredentials):
             raise VideoTestSuiteError(
                 "The Free Pilot POC backend needs an AI Studio API key."
