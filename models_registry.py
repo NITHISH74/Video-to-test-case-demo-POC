@@ -81,7 +81,8 @@ DEFAULT_MODEL_ID: str = next(
 # ---------------------------------------------------------------------------
 BACKEND_AI_STUDIO = "Free Pilot POC (Google AI Studio)"
 BACKEND_VERTEX = "Enterprise Vertex AI"
-BACKEND_OPTIONS: tuple[str, ...] = (BACKEND_AI_STUDIO, BACKEND_VERTEX)
+BACKEND_AZURE = "Azure Video Indexer + Foundry"
+BACKEND_OPTIONS: tuple[str, ...] = (BACKEND_AI_STUDIO, BACKEND_VERTEX, BACKEND_AZURE)
 
 MEDIA_RESOLUTION_OPTIONS: tuple[str, ...] = ("HIGH", "MEDIUM", "LOW")
 DEFAULT_MEDIA_RESOLUTION = "HIGH"
@@ -163,6 +164,8 @@ class AnalysisConfig:
     prompt_context: PromptContext = field(default_factory=PromptContext)
 
     def validate(self) -> None:
+        if self.backend == BACKEND_AZURE:
+            return  # Deployment and Azure settings are validated by the provider.
         if self.model_id not in MODELS_REGISTRY:
             raise VideoTestSuiteError(f"Unknown model '{self.model_id}'.")
         if not FPS_MIN <= float(self.fps) <= FPS_MAX:
@@ -726,7 +729,7 @@ def _run_vertex(
 # ---------------------------------------------------------------------------
 def generate_test_suite(
     config: AnalysisConfig,
-    credentials: AIStudioCredentials | VertexCredentials,
+    credentials: AIStudioCredentials | VertexCredentials | None,
     *,
     video_path: Path | str | None = None,
     video_bytes: bytes | None = None,
@@ -739,6 +742,12 @@ def generate_test_suite(
     config.validate()
     progress = progress or ExecutionProgress()
     mime_type = mime_type_for(video_filename)
+
+    if config.backend == BACKEND_AZURE:
+        from azure_pipeline import run
+        if not video_path:
+            raise VideoTestSuiteError("Upload a video for Azure Video Indexer.")
+        return run(config, video_path, progress)
 
     if config.backend == BACKEND_AI_STUDIO:
         if not isinstance(credentials, AIStudioCredentials):

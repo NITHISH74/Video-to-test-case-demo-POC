@@ -16,6 +16,9 @@ from typing import Any, Mapping
 import pandas as pd
 import streamlit as st
 
+from dotenv import load_dotenv
+from azure_pipeline import REQUIRED
+
 import models_registry
 from exporters import (
     COL_CATEGORY,
@@ -37,6 +40,7 @@ from models_registry import (
     AnalysisResult,
     AIStudioCredentials,
     BACKEND_AI_STUDIO,
+    BACKEND_AZURE,
     BACKEND_OPTIONS,
     DEFAULT_MEDIA_RESOLUTION,
     DEFAULT_MODEL_ID,
@@ -68,6 +72,8 @@ from schemas import (
     USER_INSTRUCTIONS_MAX_CHARS,
     normalize_user_instructions,
 )
+
+load_dotenv(Path(__file__).with_name(".env"), override=False, interpolate=False)
 
 APP_TITLE = "Video-to-Test-Case"
 APP_ICON = "\U0001F3AC"
@@ -200,7 +206,7 @@ def _clear_result() -> None:
 def _run_generation(
     uploaded_file: Any,
     config: AnalysisConfig,
-    credentials: AIStudioCredentials | VertexCredentials,
+    credentials: AIStudioCredentials | VertexCredentials | None,
     gcs_uri: str,
 ) -> None:
     """Execute the pipeline inside ``st.status`` and persist the result."""
@@ -222,7 +228,7 @@ def _run_generation(
             pipeline.write_detail(message)
 
         try:
-            if config.backend == BACKEND_AI_STUDIO:
+            if config.backend in (BACKEND_AI_STUDIO, BACKEND_AZURE):
                 tmp_path = _save_tmp_video(uploaded_file)
                 result = models_registry.generate_test_suite(
                     config,
@@ -255,7 +261,7 @@ def _run_generation(
             _finish_with_error(
                 status,
                 pipeline,
-                f"Unexpected error while talking to Gemini: {exc}",
+                "Unexpected Azure response. Check the service configuration." if config.backend == BACKEND_AZURE else f"Unexpected error while talking to Gemini: {exc}",
             )
             return
         finally:
@@ -339,14 +345,9 @@ def _render_error_panel(*, key_suffix: str = "main") -> None:
 def _render_sidebar() -> dict[str, Any]:
     sidebar = st.sidebar
     sidebar.title(f"{APP_ICON} {APP_TITLE}")
-    sidebar.caption("Dual backend: free AI Studio POC now, Vertex AI in production.")
-
-    backend = sidebar.radio(
-        "Execution Backend",
-        BACKEND_OPTIONS,
-        index=0,
-        help="AI Studio is ideal for the free POC. Vertex AI is the enterprise path.",
-    )
+    provider = sidebar.radio("Cloud provider", ("GCP", "Azure"))
+    backend = (BACKEND_AZURE if provider == "Azure" else
+               sidebar.radio("Google backend", BACKEND_OPTIONS[:2]))
 
     api_key = ""
     api_key_input = None
@@ -411,7 +412,7 @@ def _render_sidebar() -> dict[str, Any]:
             "Uploads go to the Gemini Files API, are processed remotely, then deleted "
             "together with the local temp copy."
         )
-    else:
+    elif backend != BACKEND_AZURE:
         project_id = sidebar.text_input(
             "GCP Project ID",
             value=os.environ.get("GOOGLE_CLOUD_PROJECT", ""),
@@ -436,35 +437,43 @@ def _render_sidebar() -> dict[str, Any]:
 
     sidebar.divider()
     model_options = list(MODELS_REGISTRY)
-    model_id = sidebar.selectbox(
-        "Model",
-        model_options,
-        index=model_options.index(DEFAULT_MODEL_ID),
-        format_func=lambda model: model_label(model, backend),
-        help="Driven by MODELS_REGISTRY in models_registry.py - add new models there.",
-    )
-    sidebar.caption(MODELS_REGISTRY[model_id]["description"])
+    if backend == BACKEND_AZURE:
+        model_id = os.getenv("AZURE_OPENAI_DEPLOYMENT") or "Not configured"
+        fps, media_resolution, thinking_level = FPS_DEFAULT, "N/A", "N/A"
+        sidebar.caption(f"Private Video Indexer upload → Foundry deployment: {model_id}")
+        missing = [key for key in REQUIRED if not os.getenv(key, "").strip()]
+        if missing:
+            sidebar.warning("Missing server settings: " + ", ".join(missing))
+    else:
+        model_id = sidebar.selectbox(
+            "Model",
+            model_options,
+            index=model_options.index(DEFAULT_MODEL_ID),
+            format_func=lambda model: model_label(model, backend),
+            help="Driven by MODELS_REGISTRY in models_registry.py - add new models there.",
+        )
+        sidebar.caption(MODELS_REGISTRY[model_id]["description"])
 
-    fps = sidebar.slider(
-        "Sampling Rate (fps)",
-        min_value=FPS_MIN,
-        max_value=FPS_MAX,
-        value=FPS_DEFAULT,
-        step=0.5,
-        help="1 frame per second is the free-tier safe default. Higher values cost more tokens.",
-    )
-    media_resolution = sidebar.selectbox(
-        "Media Resolution",
-        MEDIA_RESOLUTION_OPTIONS,
-        index=MEDIA_RESOLUTION_OPTIONS.index(DEFAULT_MEDIA_RESOLUTION),
-        help="HIGH keeps small UI text (toasts, validation) readable.",
-    )
-    thinking_level = sidebar.selectbox(
-        "Thinking Level",
-        THINKING_LEVEL_OPTIONS,
-        index=THINKING_LEVEL_OPTIONS.index(DEFAULT_THINKING_LEVEL),
-        help='"minimal" is intentionally not exposed: Gemini 3.x QA extraction needs reasoning.',
-    )
+        fps = sidebar.slider(
+            "Sampling Rate (fps)",
+            min_value=FPS_MIN,
+            max_value=FPS_MAX,
+            value=FPS_DEFAULT,
+            step=0.5,
+            help="1 frame per second is the free-tier safe default. Higher values cost more tokens.",
+        )
+        media_resolution = sidebar.selectbox(
+            "Media Resolution",
+            MEDIA_RESOLUTION_OPTIONS,
+            index=MEDIA_RESOLUTION_OPTIONS.index(DEFAULT_MEDIA_RESOLUTION),
+            help="HIGH keeps small UI text (toasts, validation) readable.",
+        )
+        thinking_level = sidebar.selectbox(
+            "Thinking Level",
+            THINKING_LEVEL_OPTIONS,
+            index=THINKING_LEVEL_OPTIONS.index(DEFAULT_THINKING_LEVEL),
+            help='"minimal" is intentionally not exposed: Gemini 3.x QA extraction needs reasoning.',
+        )
 
     sidebar.divider()
     sidebar.subheader("Context (optional)")
@@ -492,9 +501,9 @@ def _render_sidebar() -> dict[str, Any]:
                 [
                     f"- **Backend:** {backend}",
                     f"- **Model:** `{model_id}`",
-                    f"- **fps:** {fps}",
+                    *([f"- **fps:** {fps}",
                     f"- **Media resolution:** {media_resolution}",
-                    f"- **Thinking level:** {thinking_level}",
+                    f"- **Thinking level:** {thinking_level}"] if backend != BACKEND_AZURE else []),
                     f"- **Output focus:** {output_focus}",
                 ]
             )
@@ -645,8 +654,8 @@ def _render_upload_workspace(settings: Mapping[str, Any]) -> Any:
         "Generate QA Test Cases",
         type="primary",
         width="stretch",
-        disabled=uploaded_file is None,
-        help="Sends the video plus your instructions to Gemini.",
+        disabled=uploaded_file is None or (settings["backend"] == BACKEND_AZURE and any(not os.getenv(k, "").strip() for k in REQUIRED)),
+        help="Sends the video to the selected provider.",
     )
 
     if uploaded_file is None:
@@ -698,11 +707,13 @@ def _render_upload_workspace(settings: Mapping[str, Any]) -> Any:
             ],
         }
     )
+    if settings["backend"] == BACKEND_AZURE:
+        summary = summary[~summary.Setting.isin(["fps", "Media resolution", "Thinking level"])]
     st.dataframe(summary, hide_index=True, width="stretch")
 
     if getattr(uploaded_file, "size", 0) > 20 * 1024 * 1024:
         st.caption(
-            "Large file detected - the Gemini Files API upload can take a moment; "
+            "Large file detected - the video upload can take a moment; "
             "the progress panel reports each stage."
         )
     return uploaded_file if generate_clicked else None
@@ -736,7 +747,7 @@ def _metrics_row(result: AnalysisResult) -> None:
     )
     st.caption(
         f"Model `{result.model_id}` - {result.backend} - {result.upload_mode} - "
-        f"{result.fps} fps - {result.media_resolution} - thinking `{result.thinking_level}`"
+        + (f"{result.fps} fps - {result.media_resolution} - thinking `{result.thinking_level}`" if result.backend != BACKEND_AZURE else "timestamped OCR + transcript")
     )
 
 
@@ -935,7 +946,7 @@ def main() -> None:
     st.title(f"{APP_ICON} {APP_TITLE}")
     st.caption(
         "Turn a demo / walkthrough recording into an editable, exportable QA test suite "
-        "using Gemini video understanding (visual UI + presenter audio)."
+        "using Google Gemini or Azure Video Indexer and Foundry."
     )
 
     uploaded_file = _render_upload_workspace(settings)
@@ -968,9 +979,11 @@ def main() -> None:
             ),
         )
         if settings["backend"] == BACKEND_AI_STUDIO:
-            credentials: AIStudioCredentials | VertexCredentials = AIStudioCredentials(
+            credentials: AIStudioCredentials | VertexCredentials | None = AIStudioCredentials(
                 api_key=settings["api_key"]
             )
+        elif settings["backend"] == BACKEND_AZURE:
+            credentials = None  # Azure credentials stay in the server environment.
         else:
             credentials = VertexCredentials(
                 project_id=settings["project_id"], location=settings["location"]
@@ -984,26 +997,33 @@ def main() -> None:
         _render_results(result, settings)
     else:
         st.divider()
-        with st.expander("How it works", expanded=False):
-            st.markdown(
-                "\n".join(
-                    [
-                        "1. **Upload** - the video is streamed to the Gemini Files API (AI Studio) "
-                        "or sent inline / by `gs://` URI (Vertex AI).",
-                        "2. **Process** - Gemini validates and indexes the video; the app polls "
-                        "`client.files.get()` until the state is `ACTIVE` and aborts cleanly on `FAILED`.",
-                        "3. **Analyze** - a single multimodal call receives the video part first "
-                        "(`fps`, media resolution, thinking level), then the QA prompt.",
-                        "4. **Validate** - the JSON answer is parsed into the Pydantic `TestSuite` "
-                        "schema and normalized (sequential ids, clean timestamp windows).",
-                        "5. **Export** - edit the table, then download CSV, JSON or Gherkin.",
-                    ]
-                )
+        if settings["backend"] == BACKEND_AZURE:
+            st.info("Video Indexer extracts timestamped speech and screen text. Foundry uses that evidence to draft cases for review and export.")
+        else:
+            _how_google_works()
+
+
+def _how_google_works():
+    with st.expander("How it works", expanded=False):
+        st.markdown(
+            "\n".join(
+                [
+                    "1. **Upload** - the video is streamed to the Gemini Files API (AI Studio) "
+                    "or sent inline / by `gs://` URI (Vertex AI).",
+                    "2. **Process** - Gemini validates and indexes the video; the app polls "
+                    "`client.files.get()` until the state is `ACTIVE` and aborts cleanly on `FAILED`.",
+                    "3. **Analyze** - a single multimodal call receives the video part first "
+                    "(`fps`, media resolution, thinking level), then the QA prompt.",
+                    "4. **Validate** - the JSON answer is parsed into the Pydantic `TestSuite` "
+                    "schema and normalized (sequential ids, clean timestamp windows).",
+                    "5. **Export** - edit the table, then download CSV, JSON or Gherkin.",
+                ]
             )
-        st.info(
-            "Session persistence is on: results survive reruns, so editing, downloading "
-            "or tweaking the sidebar will never clear your generated suite."
         )
+    st.info(
+        "Session persistence is on: results survive reruns, so editing, downloading "
+        "or tweaking the sidebar will never clear your generated suite."
+    )
 
 
 if __name__ == "__main__":

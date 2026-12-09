@@ -1,14 +1,28 @@
 # 🎬 Video-to-Test-Case — Streamlit POC
 
-Turn a screen-recorded **software demo / walkthrough video** into a structured, editable, exportable **QA test suite** — using Gemini video understanding that reads **both the visual UI** (screens, toasts, validation, empty states) **and the spoken presenter audio** (caveats, limits, role rules).
+Turn a screen-recorded **software demo / walkthrough video** into a structured, editable, exportable **QA test suite** — using Azure Video Indexer + a Foundry GPT-4.1 deployment, or Gemini video understanding that reads **both the visual UI** (screens, toasts, validation, empty states) **and the spoken presenter audio** (caveats, limits, role rules).
 
 | | |
 |---|---|
 | **UI** | Streamlit (`>=1.40`) |
 | **AI** | `google-genai` SDK (the new SDK — `from google import genai`) |
 | **Structured output** | Pydantic v2 `response_schema` → guaranteed JSON |
-| **Backends** | Free Pilot POC (AI Studio) **or** Enterprise (Vertex AI) |
+| **Backends** | Google AI Studio, Google Vertex AI, or Azure Video Indexer + Foundry |
 | **Exports** | CSV (TestRail/Jira/Excel) · JSON · Gherkin `.feature` |
+
+## Azure quick start
+
+1. Install dependencies: `python -m pip install -r requirements.txt`. Copy `.env.example` to `.env` alongside `app.py`. The app reads it on startup; deployment environment variables take precedence. Never commit keys, tokens, or videos.
+2. Set all eight Video Indexer values in the template. Use the subscription containing the VI account, its ARM resource **name**, its separate VI **account ID**, and its region code. Use the app registration's secret **value**, not its ID. The app identity must be authorized at the VI resource to call `Microsoft.VideoIndexer/accounts/generateAccessToken/action` for an account-scoped Contributor token. Subscription visibility or Reader alone does not establish that permission.
+3. Set the four `AZURE_OPENAI_*` values from your deployed GPT-4.1 **Azure OpenAI** deployment in Foundry. Use the HTTPS resource root (not a project, `/models`, or full chat URL), the deployment **name** (not necessarily `gpt-4.1`), its API key, and its supported dated chat-completions API version. A generic Foundry model-inference endpoint is not interchangeable.
+4. Run `python -m streamlit run app.py`. Choose **Azure**, upload a short non-sensitive narrated demo, and click **Generate QA Test Cases**. Check timestamps and expected results against the recording before export. Switch to **GCP** for the existing Gemini routes. No ffmpeg installation is needed.
+
+**Data and operations.** The Azure route streams a private multipart upload to VI, polls its index, sends timestamped OCR and narration (not raw frames) to Foundry, and validates the returned JSON with the same test-suite schema as Gemini. OCR alone cannot prove a button was enabled or clicked. Azure cost is shown as `n/a`, not a Gemini estimate. Both services may incur charges. Empty indexes, index timeout, oversized evidence, and incomplete model outputs fail explicitly rather than silently generating partial suites.
+
+**Deployment boundary.** Two Azure jobs per Python process can run concurrently. Each run uses its own clients, temporary file and remote video ID. The app attempts deletion of the private VI video on success and handled indexing failures; crashes or ambiguous upload responses can leave orphaned videos. Configure a retention/reconciliation process. For a shared deployment inject secrets from a secret manager, restrict access with SSO, set upload limits and quotas, and verify data residency. Streamlit jobs and editing state are session-bound, not durable. Use session affinity for replicas. For restart-safe or high-volume work, move the provider call into queue-backed workers with durable job IDs, tenant-scoped result storage, and global admission limits before scaling out.
+
+**Verification:** `python -m unittest discover -s tests` exercises the Azure workflow offline. For live acceptance, verify a suite is generated and exportable, and confirm the uploaded video is removed from the VI account.
+
 
 ---
 
